@@ -1,0 +1,357 @@
+---
+title: "Single-Cell RNA-seq Analysis: Seurat + Harmony Integration"
+author: "Christian Abosede"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(warning = FALSE, message = FALSE)
+```
+
+<!--
+Reusable scRNA-seq analysis pipeline.
+Covers: 10x data loading → QC → normalisation → Harmony integration →
+        UMAP/clustering → cell-type annotation → DEG analysis → visualisation.
+
+To adapt to a new experiment:
+  1. Set DATA_DIR and SAMPLE_DIRS to your Cell Ranger output paths.
+  2. Update SAMPLE_CONDITIONS and SAMPLE_IDS to match your samples.
+  3. Set QC thresholds (MIN_FEATURES, MAX_FEATURES, MAX_MT_PCT) based on
+     your data's VlnPlot distributions.
+  4. Adjust HARMONY_DIMS and CLUSTER_RESOLUTION after inspecting the ElbowPlot.
+  5. Update CELL_TYPE_MAP to reflect your cluster annotation decisions.
+
+Dependencies: Seurat, SeuratObject, dplyr, patchwork, ggplot2, RColorBrewer,
+              harmony, ggrepel, openxlsx, ggvenn
+-->
+
+```{r libraries}
+library(Seurat)
+library(SeuratObject)
+library(dplyr)
+library(patchwork)
+library(ggplot2)
+library(RColorBrewer)
+library(harmony)
+library(ggrepel)
+library(openxlsx)
+
+set.seed(12345)
+```
+
+```{r config}
+# ── CONFIG ───────────────────────────────────────────────────────────────────
+DATA_DIR   <- "cellranger_output"      # Root directory for Cell Ranger output
+OUTPUT_DIR <- "results"                # Where figures and tables will be saved
+
+# Named list: sample ID → subfolder under DATA_DIR/[id]/outs/filtered_feature_bc_matrix
+SAMPLE_IDS <- c("Sample_1", "Sample_2", "Sample_3")
+
+# Condition labels (same order as SAMPLE_IDS)
+SAMPLE_CONDITIONS <- c("Control_Young", "Control_Aged", "Knockout_Aged")
+
+# QC thresholds — adjust after inspecting VlnPlots
+MIN_FEATURES <- 200
+MAX_FEATURES <- 7000
+MAX_MT_PCT   <- 15
+
+# rRNA-contaminant genes to remove (mouse-specific defaults; remove if human)
+CONTAMINANT_GENES <- c("Gm42418", "AY036118")
+
+# Harmony integration settings
+HARMONY_DIMS       <- 1:30
+CLUSTER_RESOLUTION <- 0.15
+
+# Marker genes for cluster annotation — replace with markers for your cell types
+MARKER_GENES <- c(
+  "Pax7", "Myf5", "Myod1", "Myog", "Mymk",
+  "Col1a1", "Pdgfra", "Pecam1", "Ptprc", "Rgs5"
+)
+
+# ── EDIT THIS MAP after running FindAllMarkers and inspecting DotPlot ─────────
+CELL_TYPE_MAP <- c(
+  "0" = "Cell_Type_A",
+  "1" = "Cell_Type_B",
+  "2" = "Cell_Type_C"
+  # Add remaining clusters here
+)
+# ─────────────────────────────────────────────────────────────────────────────
+
+dir.create(file.path(OUTPUT_DIR, "figures"), recursive = TRUE, showWarnings = FALSE)
+dir.create(file.path(OUTPUT_DIR, "tables"),  recursive = TRUE, showWarnings = FALSE)
+
+fig_path <- function(fname) file.path(OUTPUT_DIR, "figures", fname)
+tab_path <- function(fname) file.path(OUTPUT_DIR, "tables",  fname)
+```
+
+# 1. Load 10x data and create Seurat objects
+
+```{r load-data}
+seurat_list <- lapply(seq_along(SAMPLE_IDS), function(i) {
+  id        <- SAMPLE_IDS[i]
+  condition <- SAMPLE_CONDITIONS[i]
+  data_path <- file.path(DATA_DIR, id, "outs", "filtered_feature_bc_matrix")
+
+  counts_mat <- Read10X(data.dir = data_path)
+  obj <- CreateSeuratObject(counts = counts_mat, project = id,
+                             min.cells = 3, min.features = 200)
+  obj$condition <- condition
+  obj
+})
+
+names(seurat_list) <- SAMPLE_IDS
+```
+
+# 2. QC metrics
+
+```{r qc-metrics}
+seurat_list <- lapply(seurat_list, function(obj) {
+  obj[["percent.mt"]] <- PercentageFeatureSet(obj, pattern = "^mt-")
+  obj
+})
+
+# Inspect distributions before choosing thresholds
+lapply(seurat_list, function(obj) {
+  VlnPlot(obj, features = c("nFeature_RNA", "nCount_RNA", "percent.mt"), ncol = 3)
+})
+```
+
+# 3. Filtering
+
+```{r filtering}
+seurat_list <- lapply(seurat_list, function(obj) {
+  obj <- subset(obj, subset =
+    nFeature_RNA > MIN_FEATURES &
+    nFeature_RNA < MAX_FEATURES &
+    percent.mt   < MAX_MT_PCT)
+  obj <- subset(obj, features = setdiff(rownames(obj), CONTAMINANT_GENES))
+  obj
+})
+
+# Print retained cell counts per sample
+sapply(seurat_list, ncol)
+```
+
+# 4. Normalise and find variable features
+
+```{r normalise}
+seurat_list <- lapply(seurat_list, function(obj) {
+  obj <- NormalizeData(obj)
+  obj <- FindVariableFeatures(obj, selection.method = "vst", nfeatures = 2000)
+  obj
+})
+```
+
+# 5. Merge samples
+
+```{r merge}
+merged <- merge(seurat_list[[1]],
+                y         = seurat_list[-1],
+                add.cell.ids = SAMPLE_IDS)
+
+merged$condition <- case_when(
+  merged$orig.ident == SAMPLE_IDS[1] ~ SAMPLE_CONDITIONS[1],
+  merged$orig.ident == SAMPLE_IDS[2] ~ SAMPLE_CONDITIONS[2],
+  merged$orig.ident == SAMPLE_IDS[3] ~ SAMPLE_CONDITIONS[3]
+)
+table(merged$condition)
+```
+
+# 6. Preprocessing on merged object
+
+```{r preprocess}
+merged <- NormalizeData(merged)
+merged <- FindVariableFeatures(merged, nfeatures = 2000)
+merged <- ScaleData(merged)
+merged <- RunPCA(merged)
+```
+
+# 7. Harmony integration (batch correction)
+
+```{r harmony}
+merged <- IntegrateLayers(
+  object        = merged,
+  method        = HarmonyIntegration,
+  orig.reduction = "pca",
+  new.reduction  = "harmony",
+  verbose        = TRUE
+)
+merged <- JoinLayers(merged)
+
+# Save integrated object — reload to skip reprocessing in later sessions
+saveRDS(merged, file.path(OUTPUT_DIR, "merged_harmony_integrated.rds"))
+```
+
+# 8. UMAP and clustering
+
+```{r umap-clustering}
+ElbowPlot(merged, ndims = 50, reduction = "pca")
+
+merged <- RunUMAP(merged, reduction = "harmony", dims = HARMONY_DIMS,
+                   reduction.name = "umap.harmony")
+merged <- FindNeighbors(merged, reduction = "harmony", dims = HARMONY_DIMS)
+merged <- FindClusters(merged, resolution = CLUSTER_RESOLUTION,
+                        cluster.name = "harmony_clusters")
+```
+
+# 9. Visualise clusters
+
+```{r visualise-clusters}
+p1 <- DimPlot(merged, reduction = "umap.harmony", group.by = "condition")
+ggsave(fig_path("UMAP_by_condition.png"), p1, width = 7, height = 6, dpi = 600)
+
+p2 <- DimPlot(merged, reduction = "umap.harmony", split.by = "condition", ncol = 3)
+ggsave(fig_path("UMAP_split_by_condition.png"), p2, width = 15, height = 5, dpi = 600)
+```
+
+# 10. Marker genes per cluster
+
+```{r find-markers}
+Idents(merged) <- "harmony_clusters"
+
+markers <- FindAllMarkers(merged, only.pos = TRUE,
+                           min.pct = 0.25, logfc.threshold = 0.25)
+
+top15 <- markers %>%
+  group_by(cluster) %>%
+  slice_max(order_by = avg_log2FC, n = 15)
+
+write.csv(top15, tab_path("top15_markers_per_cluster.csv"), row.names = FALSE)
+```
+
+# 11. Dot plot — marker gene panel
+
+```{r dotplot-markers}
+p <- DotPlot(merged, features = MARKER_GENES, group.by = "harmony_clusters") +
+  RotatedAxis() +
+  scale_color_gradient2(low = "blue", mid = "white", high = "red", midpoint = 0)
+
+ggsave(fig_path("dotplot_marker_genes.png"), p, width = 14, height = 6,
+       units = "in", dpi = 600)
+```
+
+# 12. Annotate clusters
+
+```{r annotate-clusters}
+# Apply CELL_TYPE_MAP from CONFIG block (edit that map, not this code)
+merged$cell_type <- dplyr::recode(as.character(merged$harmony_clusters),
+                                   !!!CELL_TYPE_MAP,
+                                   .default = paste0("Unassigned_", merged$harmony_clusters))
+table(merged$cell_type)
+
+p <- DimPlot(merged, reduction = "umap.harmony", group.by = "cell_type",
+              label = TRUE, repel = TRUE) + NoLegend()
+ggsave(fig_path("UMAP_celltype_annotated.png"), p, width = 8, height = 6, dpi = 600)
+```
+
+# 13. DEG analysis — reusable function
+
+```{r deg-function}
+# run_deg_volcano(): compare two conditions within one cell state (or all cells).
+# Returns a list with: all DEGs, significant DEGs, and the volcano plot object.
+#
+# state_name:  a value in obj$musc_state, or "All Cells" to skip subsetting
+# ident1/2:   condition labels to compare (from obj$condition)
+# logfc_cut:  log2FC threshold for significance
+# pval_cut:   adjusted p-value threshold
+
+run_deg_volcano <- function(seurat_obj, state_col = "cell_type", state_name = "All Cells",
+                             ident1, ident2, logfc_cut = 0.6, pval_cut = 0.05) {
+  if (state_name == "All Cells") {
+    sub <- seurat_obj
+  } else {
+    sub <- subset(seurat_obj, cells = WhichCells(seurat_obj,
+                   expression = !!sym(state_col) == state_name))
+  }
+  Idents(sub) <- "condition"
+
+  deg_all       <- FindMarkers(sub, ident.1 = ident1, ident.2 = ident2,
+                                 logfc.threshold = 0, min.pct = 0.1)
+  deg_all$gene  <- rownames(deg_all)
+  label         <- paste0(gsub(" ", "", state_name), "_", ident1, "_vs_", ident2)
+  deg_sig       <- deg_all %>% filter(abs(avg_log2FC) > logfc_cut & p_val_adj < pval_cut)
+
+  write.csv(deg_all, tab_path(paste0("DEG_", label, "_ALL.csv")),         row.names = FALSE)
+  write.csv(deg_sig, tab_path(paste0("DEG_", label, "_SIGNIFICANT.csv")), row.names = FALSE)
+
+  min_nonzero_p <- min(deg_all$p_val_adj[deg_all$p_val_adj > 0], na.rm = TRUE)
+  deg_all <- deg_all %>%
+    mutate(
+      p_adj_floor = ifelse(p_val_adj == 0, min_nonzero_p, p_val_adj),
+      neg_log10_p = -log10(p_adj_floor),
+      significance = case_when(
+        avg_log2FC >  logfc_cut & p_val_adj < pval_cut ~ "Up",
+        avg_log2FC < -logfc_cut & p_val_adj < pval_cut ~ "Down",
+        TRUE ~ "NS"
+      )
+    )
+
+  top_labels <- deg_sig %>%
+    mutate(p_adj_floor = ifelse(p_val_adj == 0, min_nonzero_p, p_val_adj),
+           neg_log10_p = -log10(p_adj_floor)) %>%
+    arrange(p_val_adj) %>%
+    slice_head(n = 15)
+
+  volcano <- ggplot(deg_all, aes(x = avg_log2FC, y = neg_log10_p, color = significance)) +
+    geom_point(alpha = 0.6, size = 1.5) +
+    scale_color_manual(values = c("Up" = "red", "Down" = "blue", "NS" = "grey70")) +
+    geom_vline(xintercept = c(-logfc_cut, logfc_cut), linetype = "dashed") +
+    geom_hline(yintercept = -log10(pval_cut), linetype = "dashed") +
+    geom_text_repel(data = top_labels, aes(label = gene), size = 3,
+                    max.overlaps = 20, color = "black") +
+    theme_classic(base_size = 12) +
+    labs(title = paste0(state_name, ": ", ident1, " vs ", ident2),
+         x = "log2(Fold Change)", y = "-log10(adjusted p-value)") +
+    theme(legend.title = element_blank())
+
+  ggsave(fig_path(paste0("Volcano_", label, ".png")), volcano, width = 7, height = 6, dpi = 600)
+
+  list(all = deg_all, sig = deg_sig, plot = volcano)
+}
+```
+
+# 14. Gene set violin plot — reusable function
+
+```{r violin-function}
+# plot_geneset_violin(): violin plot of a gene set split by condition within
+# one cell state. Checks for missing genes and prints a warning.
+
+plot_geneset_violin <- function(seurat_obj, state_col = "cell_type",
+                                 state_name, genes, set_label, ncol_plot = 4) {
+  cluster_sub <- subset(seurat_obj, cells = WhichCells(seurat_obj,
+                          expression = !!sym(state_col) == state_name))
+  cluster_sub$condition <- factor(cluster_sub$condition,
+                                   levels = SAMPLE_CONDITIONS)
+
+  genes_present <- genes[genes %in% rownames(cluster_sub)]
+  missing       <- setdiff(genes, genes_present)
+  if (length(missing) > 0)
+    cat("Not found, skipped:", paste(missing, collapse = ", "), "\n")
+
+  p     <- VlnPlot(cluster_sub, features = genes_present,
+                    group.by = "condition", ncol = ncol_plot, pt.size = 0.1)
+  fname <- paste0("VlnPlot_", gsub(" ", "", state_name), "_", set_label)
+  ggsave(fig_path(paste0(fname, ".png")), p,
+         width  = ncol_plot * 3.5,
+         height = ceiling(length(genes_present) / ncol_plot) * 3.5,
+         dpi    = 600)
+  p
+}
+```
+
+# 15. Save final objects
+
+```{r save-objects}
+saveRDS(merged, file.path(OUTPUT_DIR, "merged_final_annotated.rds"))
+
+# To reload in a new session:
+# merged <- readRDS(file.path(OUTPUT_DIR, "merged_final_annotated.rds"))
+```
+
+# 16. Reproducibility log
+
+```{r session-info}
+writeLines(capture.output(sessionInfo()),
+           file.path(OUTPUT_DIR, "tables", "sessionInfo.txt"))
+```

@@ -1,0 +1,433 @@
+---
+title: "Bulk RNA-seq Analysis: DESeq2 Pipeline"
+author: "Christian Abosede"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(warning = FALSE, message = FALSE)
+```
+
+<!--
+Reusable bulk RNA-seq analysis template.
+Covers: featureCounts → TPM → DESeq2 → PCA/UMAP → volcano → GO enrichment.
+
+To adapt to a new experiment:
+  1. Set COUNT_FILE and SUMMARY_FILE to your featureCounts output paths.
+  2. Edit the sample_map and colData blocks to match your sample names and
+     experimental design (Genotype, Treatment, etc.).
+  3. Update the DESeq2 design formula and results() contrast accordingly.
+  4. Adjust pvalue_cutoff and logfc_cutoff as needed.
+  5. Replace genes_of_interest with markers relevant to your biology.
+
+Dependencies: DESeq2, tidyverse, pheatmap, ggrepel, org.Mm.eg.db (or
+              org.Hs.eg.db for human), AnnotationDbi, clusterProfiler,
+              enrichR, umap, janitor, biomaRt
+-->
+
+```{r libraries}
+library(DESeq2)
+library(tidyverse)
+library(pheatmap)
+library(ggrepel)
+library(org.Mm.eg.db)      # swap for org.Hs.eg.db for human
+library(AnnotationDbi)
+library(clusterProfiler)
+library(enrichR)
+library(umap)
+library(janitor)
+library(biomaRt)
+
+select <- dplyr::select
+count  <- dplyr::count
+rename <- dplyr::rename
+```
+
+```{r config}
+# ── CONFIG ───────────────────────────────────────────────────────────────────
+COUNT_FILE   <- "featureCounts/counts.txt"           # featureCounts output
+SUMMARY_FILE <- "featureCounts/counts.txt.summary"   # featureCounts summary
+
+CONDITION_LEVELS <- c("control", "treatment")        # reference level first
+DESIGN_FORMULA   <- ~ Genotype                       # DESeq2 design
+CONTRAST         <- c("Genotype", "treatment", "control")
+
+PVALUE_CUTOFF <- 0.05
+LOGFC_CUTOFF  <- 0.6
+
+FIG_DIR <- "results/figures"
+TAB_DIR <- "results/tables"
+# ─────────────────────────────────────────────────────────────────────────────
+
+dir.create(FIG_DIR, recursive = TRUE, showWarnings = FALSE)
+dir.create(TAB_DIR, recursive = TRUE, showWarnings = FALSE)
+
+save_table <- function(df, filename) {
+  write.csv(df, file = file.path(TAB_DIR, filename), row.names = FALSE)
+}
+
+save_fig <- function(plot, filename, width = 7, height = 5, dpi = 600) {
+  ggsave(filename = file.path(FIG_DIR, filename), plot = plot,
+         width = width, height = height, dpi = dpi)
+}
+
+save_grid_fig <- function(filename, draw_expr, width = 7, height = 6, dpi = 600) {
+  png(file.path(FIG_DIR, filename), width = width, height = height,
+      units = "in", res = dpi)
+  eval(draw_expr, envir = parent.frame())
+  dev.off()
+}
+```
+
+# 1. Load counts
+
+```{r load-counts}
+stopifnot(file.exists(COUNT_FILE))
+countdata <- read.table(COUNT_FILE, header = TRUE, row.names = 1)
+
+counts <- list(
+  annotation = countdata[, 1:5],
+  counts     = as.matrix(countdata[, 6:ncol(countdata)])
+)
+counts$targets <- colnames(counts$counts)
+
+counts$stat <- if (file.exists(SUMMARY_FILE)) {
+  read.table(SUMMARY_FILE, header = TRUE, row.names = 1)
+} else {
+  data.frame()
+}
+
+# Strip BAM-path and lane suffixes from column names
+clean_sample_names <- function(x) {
+  x <- gsub("\\.bam$", "", x)
+  x <- gsub("_L\\d+_Aligned\\.sortedByCoord\\.out", "", x)
+  x <- gsub("^.*/", "", x)      # remove any leading directory path
+  x
+}
+
+colnames(counts$counts) <- clean_sample_names(colnames(counts$counts))
+counts$targets          <- clean_sample_names(counts$targets)
+if (ncol(counts$stat) > 0) colnames(counts$stat) <- counts$targets
+```
+
+# 2. Sample metadata
+
+```{r sample-metadata}
+# ── EDIT THIS BLOCK to match your samples ────────────────────────────────────
+# Map cleaned column names to human-readable sample names.
+# Add or remove rows to match your dataset.
+sample_map <- tribble(
+  ~fileID,     ~SampleName,
+  "Control_1", "ctrl-1",
+  "Control_2", "ctrl-2",
+  "Control_3", "ctrl-3",
+  "Treated_1", "treat-1",
+  "Treated_2", "treat-2",
+  "Treated_3", "treat-3"
+)
+
+# Samples to exclude based on QC (e.g. PCA outliers, low mapping rate).
+# Document the reason for exclusion in your Methods section.
+samples_to_remove <- character(0)
+# ─────────────────────────────────────────────────────────────────────────────
+
+samples         <- setdiff(counts$targets, samples_to_remove)
+counts_filtered <- counts$counts[, samples, drop = FALSE]
+
+colData <- data.frame(Sample = samples) %>%
+  mutate(
+    Sample = as.character(Sample),
+    fileID = gsub("_L\\d+.*", "", Sample)
+  ) %>%
+  left_join(sample_map, by = "fileID") %>%
+  separate(SampleName, into = c("BaseGroup", "Replicate"), sep = "-", remove = FALSE) %>%
+  mutate(
+    Genotype = ifelse(grepl("^ctrl", SampleName), "control", "treatment")
+  ) %>%
+  column_to_rownames("Sample")
+
+colData <- colData[samples, , drop = FALSE]
+stopifnot(all(colnames(counts_filtered) == rownames(colData)))
+print(colData)
+```
+
+# 3. TPM normalisation
+
+```{r tpm}
+gene_lengths <- counts$annotation$Length
+names(gene_lengths) <- rownames(counts$annotation)
+
+calculate_tpm <- function(count_matrix, gene_lengths) {
+  stopifnot(all(rownames(count_matrix) %in% names(gene_lengths)))
+  gene_lengths <- gene_lengths[rownames(count_matrix)]
+  rate <- sweep(count_matrix, 1, gene_lengths, "/")
+  tpm  <- sweep(rate, 2, colSums(rate), "/") * 1e6
+  as.data.frame(tpm)
+}
+
+tpm <- calculate_tpm(counts_filtered, gene_lengths) %>%
+  rownames_to_column("Gene")
+
+tpm$Ensembl_ID <- gsub("\\..*", "", tpm$Gene)
+
+symbols <- mapIds(org.Mm.eg.db, keys = tpm$Ensembl_ID, column = "SYMBOL",
+                  keytype = "ENSEMBL", multiVals = "first")
+tpm$GeneSymbol <- symbols
+tpm$GeneSymbol[is.na(tpm$GeneSymbol)] <- tpm$Ensembl_ID[is.na(tpm$GeneSymbol)]
+
+# Remove low-confidence predicted gene models (Gm*, *Rik, LOC*)
+tpm_clean <- tpm %>% filter(!grepl("^Gm|Rik$|^LOC", GeneSymbol))
+
+sample_cols <- setdiff(colnames(tpm_clean), c("Gene", "Ensembl_ID", "GeneSymbol"))
+
+# For duplicate Ensembl-to-symbol mappings, keep the highest-expressed record
+tpm_collapsed <- tpm_clean %>%
+  mutate(mean_TPM = rowMeans(across(all_of(sample_cols)))) %>%
+  group_by(GeneSymbol) %>%
+  slice_max(mean_TPM, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  select(-Gene, -Ensembl_ID, -mean_TPM)
+
+tpm_matrix     <- tpm_collapsed %>% column_to_rownames("GeneSymbol")
+log_tpm_matrix <- log2(tpm_matrix + 1)
+
+stopifnot(!any(duplicated(rownames(tpm_matrix))))
+save_table(tpm_collapsed, "TPM_collapsed_by_symbol.csv")
+```
+
+# 4. Exploratory heatmaps
+
+```{r heatmap-top-variable}
+top_var_genes <- log_tpm_matrix %>%
+  apply(1, var) %>%
+  sort(decreasing = TRUE) %>%
+  head(30) %>%
+  names()
+
+save_grid_fig("Heatmap_top30_variable_genes.png", quote(
+  pheatmap(
+    log_tpm_matrix[top_var_genes, ],
+    scale = "row", cluster_rows = TRUE, cluster_cols = FALSE,
+    fontsize = 12, fontsize_row = 10, fontsize_col = 10,
+    main = "Top 30 Most Variable Genes (log2 TPM)"
+  )
+))
+```
+
+```{r heatmap-genes-of-interest}
+# ── EDIT: replace with markers relevant to your biology ───────────────────────
+genes_of_interest <- c(
+  "Pax7", "Myod1", "Myog", "Myf5", "Cdkn1c",
+  "Actb", "Stat3", "Foxo3", "Spry1", "Vcam1"
+)
+# ─────────────────────────────────────────────────────────────────────────────
+
+genes_present  <- intersect(genes_of_interest, rownames(log_tpm_matrix))
+annotation_col <- colData[, "Genotype", drop = FALSE]
+
+save_grid_fig("Heatmap_genes_of_interest.png", quote(
+  pheatmap(
+    log_tpm_matrix[genes_present, , drop = FALSE],
+    scale = "row", annotation_col = annotation_col, show_rownames = TRUE,
+    cluster_rows = TRUE, cluster_cols = FALSE,
+    fontsize_row = 8, fontsize_col = 10,
+    main = "Genes of interest (log2 TPM)"
+  )
+))
+```
+
+# 5. DESeq2 differential expression
+
+```{r deseq2}
+dds <- DESeqDataSetFromMatrix(countData = counts_filtered,
+                               colData   = colData,
+                               design    = DESIGN_FORMULA)
+dds <- dds[rowSums(counts(dds)) >= 10, ]
+dds <- DESeq(dds)
+```
+
+```{r pca-umap}
+set.seed(42)
+
+rld        <- rlog(dds)
+pca_data   <- plotPCA(rld, intgroup = "Genotype", returnData = TRUE)
+percentVar <- round(100 * attr(pca_data, "percentVar"))
+
+p_pca <- ggplot(pca_data, aes(x = PC1, y = PC2, color = Genotype, label = name)) +
+  geom_point(size = 3) +
+  geom_text_repel(size = 3, max.overlaps = 20) +
+  labs(
+    title = "PCA — rlog-transformed counts",
+    x = paste0("PC1 (", percentVar[1], "% variance)"),
+    y = paste0("PC2 (", percentVar[2], "% variance)")
+  ) +
+  theme_minimal(base_size = 14)
+save_fig(p_pca, "PCA_rlog_counts.png")
+
+rlog_mat          <- assay(rld)
+top_umap_gene_idx <- order(rowVars(rlog_mat), decreasing = TRUE)[1:500]
+n_neighbors       <- min(10, ncol(rlog_mat) - 1)
+
+umap_res <- umap::umap(
+  t(rlog_mat[top_umap_gene_idx, ]),
+  config = umap::umap.defaults %>%
+    modifyList(list(n_neighbors = n_neighbors, random_state = 42))
+)
+
+umap_df <- as.data.frame(umap_res$layout) %>%
+  rownames_to_column("Sample") %>%
+  left_join(colData %>% rownames_to_column("Sample"), by = "Sample")
+
+p_umap <- ggplot(umap_df, aes(x = V1, y = V2, color = Genotype, label = Sample)) +
+  geom_point(size = 3) +
+  geom_text_repel(size = 3, max.overlaps = 20) +
+  labs(title = "UMAP — rlog top 500 variable genes", x = "UMAP1", y = "UMAP2") +
+  theme_minimal(base_size = 14)
+save_fig(p_umap, "UMAP_rlog_top500.png")
+```
+
+```{r deseq2-results}
+res    <- results(dds, contrast = CONTRAST)
+res    <- res[order(res$pvalue), ]
+res_df <- as.data.frame(res) %>% rownames_to_column("gene")
+
+res_df$Ensembl_ID <- gsub("\\..*", "", res_df$gene)
+deg_symbols <- mapIds(org.Mm.eg.db, keys = res_df$Ensembl_ID,
+                      column = "SYMBOL", keytype = "ENSEMBL", multiVals = "first")
+res_df$GeneSymbol <- deg_symbols
+res_df$GeneSymbol[is.na(res_df$GeneSymbol)] <- res_df$Ensembl_ID[is.na(res_df$GeneSymbol)]
+
+# Add gene biotype and description from Ensembl via biomaRt
+mart <- useEnsembl(biomart = "genes", dataset = "mmusculus_gene_ensembl")
+gene_annot <- getBM(
+  attributes = c("ensembl_gene_id", "gene_biotype", "description"),
+  filters    = "ensembl_gene_id",
+  values     = res_df$Ensembl_ID,
+  mart       = mart
+) %>% distinct(ensembl_gene_id, .keep_all = TRUE)
+
+res_df <- res_df %>%
+  left_join(gene_annot, by = c("Ensembl_ID" = "ensembl_gene_id")) %>%
+  rename(GeneType = gene_biotype, GeneDescription = description) %>%
+  mutate(
+    GeneDescription = gsub("\\s*\\[Source:.*\\]$", "", GeneDescription),
+    GeneType = ifelse(GeneType == "" | is.na(GeneType), "unknown", GeneType)
+  )
+
+save_table(res_df, "DESeq2_results_full.csv")
+
+res_df <- res_df %>%
+  mutate(sig = case_when(
+    pvalue < PVALUE_CUTOFF & log2FoldChange >  LOGFC_CUTOFF ~ "UP",
+    pvalue < PVALUE_CUTOFF & log2FoldChange < -LOGFC_CUTOFF ~ "DOWN",
+    TRUE ~ "NS"
+  ))
+
+res_sig    <- res_df %>% filter(sig != "NS") %>% arrange(pvalue)
+up_count   <- sum(res_sig$sig == "UP")
+down_count <- sum(res_sig$sig == "DOWN")
+save_table(res_sig, "DEGs_significant.csv")
+```
+
+```{r volcano-plot}
+top_labeled <- res_sig %>% filter(!is.na(pvalue)) %>% slice_min(pvalue, n = 20)
+
+p_volcano <- ggplot(res_df, aes(x = log2FoldChange, y = -log10(pvalue), color = sig)) +
+  geom_point(alpha = 0.8) +
+  annotate("text", x =  5, y = max(-log10(res_df$pvalue), na.rm = TRUE),
+           label = paste0("UP: ", up_count), color = "red", size = 6) +
+  annotate("text", x = -5, y = max(-log10(res_df$pvalue), na.rm = TRUE),
+           label = paste0("DOWN: ", down_count), color = "blue", size = 6) +
+  scale_color_manual(values = c("UP" = "red", "DOWN" = "blue", "NS" = "grey")) +
+  coord_cartesian(xlim = c(-8.5, 8.5)) +
+  theme_minimal(base_size = 16) +
+  labs(
+    title = paste0(CONTRAST[2], " vs ", CONTRAST[3], " — Volcano Plot"),
+    subtitle = paste0("p < ", PVALUE_CUTOFF, ", |log2FC| > ", LOGFC_CUTOFF),
+    x = "Log2 Fold Change", y = "-Log10(p-value)", color = "Significance"
+  )
+save_fig(p_volcano, "Volcano_plot.png", width = 9, height = 8)
+```
+
+```{r gene-type-pie}
+# Pie chart of DEG biotypes — useful for distinguishing coding vs non-coding
+plot_genetype_pie <- function(df, title) {
+  df %>%
+    count(GeneType, name = "n") %>%
+    arrange(desc(n)) %>%
+    mutate(pct = n / sum(n) * 100, label = paste0(round(pct, 1), "%")) %>%
+    ggplot(aes(x = "", y = n, fill = GeneType)) +
+    geom_bar(stat = "identity", width = 1, color = "white") +
+    coord_polar(theta = "y") +
+    geom_text(aes(label = label), position = position_stack(vjust = 0.5), size = 3) +
+    labs(title = title, fill = "Gene type") +
+    theme_void() +
+    theme(legend.position = "right",
+          plot.title = element_text(hjust = 0.5, face = "bold"))
+}
+
+save_fig(plot_genetype_pie(res_sig,                        "All significant DEGs by gene type"),   "piechart_DEGs_genetype_all.png")
+save_fig(plot_genetype_pie(res_sig %>% filter(sig=="UP"),  "Upregulated DEGs by gene type"),        "piechart_DEGs_genetype_up.png")
+save_fig(plot_genetype_pie(res_sig %>% filter(sig=="DOWN"),"Downregulated DEGs by gene type"),      "piechart_DEGs_genetype_down.png")
+```
+
+# 6. GO enrichment (Enrichr)
+
+```{r go-enrichment}
+library(enrichR)
+
+db <- "GO_Biological_Process_2025"
+
+enrich_res <- enrichr(unique(res_sig$GeneSymbol), db)[[db]] %>%
+  mutate(
+    GeneCount = sapply(strsplit(Genes, ";"), length),
+    GeneRatio = as.numeric(gsub("/.*", "", Overlap)) /
+                as.numeric(gsub(".*/", "", Overlap))
+  )
+save_table(enrich_res, "GO_BP_enrichment_full.csv")
+
+top_go <- enrich_res %>%
+  filter(Adjusted.P.value < 0.05) %>%
+  arrange(Adjusted.P.value) %>%
+  slice_head(n = 20) %>%
+  mutate(Term = fct_reorder(Term, GeneRatio))
+
+if (nrow(top_go) > 0) {
+  p_go <- ggplot(top_go, aes(x = GeneRatio, y = Term)) +
+    geom_point(aes(size = GeneCount, color = Adjusted.P.value)) +
+    scale_color_gradient(low = "red", high = "blue", name = "Adj. P-value") +
+    scale_size(name = "Gene Count") +
+    labs(title = "GO Biological Process enrichment",
+         x = "Gene Ratio", y = NULL) +
+    theme_minimal(base_size = 10) +
+    theme(plot.title = element_text(hjust = 0.5))
+  save_fig(p_go, "GO_BP_dotplot.png", width = 7, height = 5)
+} else {
+  message("No GO BP terms passed Adjusted.P.value < 0.05.")
+}
+```
+
+# 7. Correlation heatmap
+
+```{r correlation-heatmap}
+library(pheatmap)
+
+# Compute pairwise Pearson correlation across samples using normalised counts
+norm_counts <- counts(dds, normalized = TRUE)
+correlation <- cor(norm_counts, use = "pairwise.complete.obs")
+
+save_grid_fig("Sample_correlation_heatmap.png", quote(
+  pheatmap(
+    correlation,
+    color = colorRampPalette(c("navy", "white", "firebrick3"))(50),
+    main = "Sample-to-sample Pearson correlation"
+  )
+))
+```
+
+# 8. Reproducibility log
+
+```{r session-info}
+writeLines(capture.output(sessionInfo()), file.path(TAB_DIR, "sessionInfo.txt"))
+```
